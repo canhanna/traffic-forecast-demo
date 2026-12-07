@@ -36,10 +36,16 @@ class ChronosZeroShot(Forecaster):
     # -------- tạo đầu vào
     def _prep(self, z, ctx):
         nb8 = None if ctx.get("neigh") is None else ctx["neigh"][:, 1:]
-        self._nb = z[:, nb8].mean(axis=2) if ("nb" in self.cov and nb8 is not None) else None
+        nbs = ctx.get("nb_series")          # (T, N) tín hiệu lân cận tính sẵn (tập lân cận có kích thước khác nhau)
+        if "nb" not in self.cov:
+            self._nb = None
+        elif nbs is not None:
+            self._nb = np.asarray(nbs, dtype=np.float32)
+        elif nb8 is not None:
+            self._nb = z[:, nb8].mean(axis=2)
+        else:
+            raise ValueError("biến 'nb' cần ctx['neigh'] (nguồn milan_block) hoặc ctx['nb_series']")
         self._city = z.mean(axis=1) if "city" in self.cov else None
-        if "nb" in self.cov and nb8 is None:
-            raise ValueError("biến 'nb' cần ctx['neigh'] (nguồn milan_block)")
 
     def _item(self, z, ctx, lo, o, n, H, future):
         tgt = z[lo:o + 1, n].astype(np.float32)

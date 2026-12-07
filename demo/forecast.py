@@ -2,7 +2,11 @@
 
 Quy trình (khớp với chương 3-4 của đồ án):
   1. Đọc CSV (cột thời gian + một hay nhiều cột lưu lượng), gộp theo giờ, nội suy khe <= 3 giờ.
-  2. Chia mỗi chuỗi cho trung bình lịch sử (thang đo chung) rồi dự báo Chronos-2 zero-shot trên CPU (phân vị 5/50/95%).
+  2. Chia mỗi chuỗi cho trung bình lịch sử (thang đo chung) rồi dự báo bằng cấu hình đã cố định ở mục 3.2.3 của đồ án:
+     Chronos-2 [nb, city] zero-shot (phân vị 5/50/95%). Hai biến phụ trợ chỉ lấy phần quá khứ:
+       nb   = trung bình các chuỗi lân cận của từng chuỗi (tệp --neighbors, hoặc suy từ tên cột "trạm/sector");
+       city = trung bình mọi chuỗi trong tệp.
+     Tệp chỉ có một chuỗi thì không có thông tin lân cận và chương trình dùng Chronos-2 không biến phụ trợ.
   3. Hiệu chuẩn khoảng bằng CQR: chạy lại dự báo tại các mốc quá khứ gần nhất (walk-forward, chỉ dùng dữ liệu <= mốc),
      tính điểm lệch max(lo-y, y-hi) theo từng chân trời, mở rộng khoảng thêm phân vị bảo thủ của điểm lệch.
   4. Tự kiểm tra: dành phần mốc cuối làm "backtest" để báo độ phủ thực tế trước/sau hiệu chuẩn.
@@ -11,7 +15,7 @@ Quy trình (khớp với chương 3-4 của đồ án):
   6. Xuất báo cáo HTML tự chứa (biểu đồ nhúng), CSV dự báo và JSON tóm tắt.
 
 Chạy (từ thư mục experiments):
-  .venv/bin/python -m demo.forecast --csv demo/sample_data/slovak_lte1800_5sectors.csv --horizon 24 --capacity 4000
+  .venv/bin/python -m demo.forecast --csv demo/sample_data/slovak_lte1800_5sites_15sectors.csv --horizon 24 --capacity 4000
 """
 from __future__ import annotations
 
@@ -81,6 +85,53 @@ def prepare(df: pd.DataFrame):
     d = df[ok_cols].iloc[s0:].clip(lower=0.0)
     scale = d.mean().clip(lower=1e-6)
     return (d / scale).values.astype(np.float32), scale, d
+
+
+# ---------------------------------------------------------------- thông tin lân cận
+def infer_neighbors(names: list[str]) -> dict[str, list[str]]:
+    """Suy quan hệ lân cận từ tên cột dạng "<trạm>/<sector>": các sector cùng trạm là lân cận của nhau."""
+    groups: dict[str, list[str]] = {}
+    for c in names:
+        if "/" in str(c):
+            groups.setdefault(str(c).rsplit("/", 1)[0], []).append(c)
+    out = {c: [] for c in names}
+    for members in groups.values():
+        for c in members:
+            out[c] = [m for m in members if m != c]
+    return out
+
+
+def load_neighbors(path: str, names: list[str]) -> dict[str, list[str]]:
+    """Tệp CSV hai cột (series, neighbor), mỗi dòng một quan hệ lân cận; quan hệ được coi là hai chiều."""
+    t = pd.read_csv(path, dtype=str)
+    if t.shape[1] < 2:
+        raise ValueError("Tệp lân cận cần hai cột: series, neighbor.")
+    known, out = set(names), {c: [] for c in names}
+    for a, b in zip(t.iloc[:, 0].str.strip(), t.iloc[:, 1].str.strip()):
+        if a not in known or b not in known:
+            raise ValueError(f"Tệp lân cận nhắc tới chuỗi không có trong dữ liệu: {a!r} – {b!r}.")
+        if a == b:
+            continue
+        if b not in out[a]: out[a].append(b)
+        if a not in out[b]: out[b].append(a)
+    return out
+
+
+def neighbor_signal(z: np.ndarray, names: list[str], neighbors: dict[str, list[str]]):
+    """Trả (nb, used): nb (T,N) là trung bình các chuỗi lân cận đã chuẩn hoá; chuỗi không có lân cận dùng trung bình
+    các chuỗi còn lại trong tệp. used[n] là danh sách lân cận thực sự dùng (rỗng = dùng trung bình các chuỗi còn lại).
+    Giá trị tại thời điểm t chỉ phụ thuộc dữ liệu tại t, nên cắt đến mốc dự báo là không dùng tương lai."""
+    pos = {c: i for i, c in enumerate(names)}
+    N = z.shape[1]
+    nb = np.empty_like(z, dtype=np.float32)
+    used = []
+    for n, c in enumerate(names):
+        ids = [pos[m] for m in neighbors.get(c, []) if m in pos and m != c]
+        used.append([names[i] for i in ids])
+        if not ids:
+            ids = [i for i in range(N) if i != n]
+        nb[:, n] = z[:, ids].mean(axis=1)
+    return nb, used
 
 
 # ---------------------------------------------------------------- hiệu chuẩn
@@ -160,26 +211,52 @@ class Result:
     anomaly: dict
     capacity: dict
     backtest: dict | None
+    neighbors: list | None = None      # None: không dùng thông tin lân cận; []: dùng trung bình các chuỗi còn lại
+    config: str = "Chronos-2"
+    compare: dict | None = None        # sai số tại các mốc quá khứ: có và không có biến lân cận
 
 
 def run(df: pd.DataFrame, horizon: int = 24, alpha: float = 0.10, capacity: float | None = None,
-        calib_origins: int = 40, model=None, threads: int = 4) -> list[Result]:
+        calib_origins: int = 40, model=None, threads: int = 4, neighbors: dict | None = None,
+        use_neighbors: bool = True, compare: bool = False) -> list[Result]:
+    """neighbors: dict tên chuỗi -> danh sách chuỗi lân cận; None thì suy từ tên cột "trạm/sector".
+    use_neighbors=False chạy từng chuỗi độc lập (Chronos-2 không biến phụ trợ).
+    compare=True chạy thêm cấu hình độc lập tại các mốc quá khứ để báo cáo sai số của hai cách."""
     z, scale, d = prepare(df)
     idx = d.index
     T, N = z.shape
+    names = list(d.columns)
     hs = list(range(1, horizon + 1))
+    spatial = bool(use_neighbors and N >= 2)
+    ctx, used = {}, [None] * N
+    if spatial:
+        nb, used = neighbor_signal(z, names, neighbors if neighbors is not None else infer_neighbors(names))
+        ctx = {"nb_series": nb}
+    cov = ("nb", "city") if spatial else ()
+    config = "Chronos-2 [nb, city]" if spatial else "Chronos-2"
     if model is None:
         from tmf.models.tsfm import ChronosZeroShot
-        model = ChronosZeroShot("amazon/chronos-2", 512, threads=threads)
+        model = ChronosZeroShot("amazon/chronos-2", 512, threads=threads, cov=cov)
         model.fit(None, None, 0, {})
+    elif hasattr(model, "cov"):
+        model.cov = cov                                              # cùng trọng số, chỉ đổi biến phụ trợ
     o_max = T - 1 - horizon
     origins = np.array([o for o in (o_max - STRIDE * k for k in range(calib_origins)) if o >= 168][::-1])
     if len(origins) < 12:
         raise ValueError(f"Lịch sử quá ngắn để hiệu chuẩn: chỉ có {len(origins)} mốc (cần >= 12).")
-    Pc = model.predict(z, idx, origins, hs, {})                      # (O,H,N,3), chỉ dùng dữ liệu <= mốc
+    Pc = model.predict(z, idx, origins, hs, ctx)                     # (O,H,N,3), chỉ dùng dữ liệu <= mốc
     Yc = np.stack([z[o + 1:o + 1 + horizon] for o in origins])          # (O,H,N)
     Q, bt = calibrate(Pc, Yc, alpha)
-    Pl = model.predict(z, idx, np.array([T - 1]), hs, {})[0]          # (H,N,3)
+    cmp_all, cmp_series = None, [None] * N
+    if compare and spatial and hasattr(model, "cov"):
+        model.cov = ()
+        P0 = model.predict(z, idx, origins, hs, {})
+        model.cov = cov
+        e1, e0 = np.abs(Yc - Pc[..., 1]), np.abs(Yc - P0[..., 1])       # sai số tuyệt đối trên chuỗi đã chuẩn hoá
+        cmp_all = {"mae_neighbors": float(e1.mean()), "mae_independent": float(e0.mean()), "n_origins": int(len(origins)),
+                   "series_better": int((e1.mean((0, 1)) < e0.mean((0, 1))).sum()), "n_series": int(N)}
+        cmp_series = [{"mae_neighbors": float(e1[:, :, n].mean()), "mae_independent": float(e0[:, :, n].mean())} for n in range(N)]
+    Pl = model.predict(z, idx, np.array([T - 1]), hs, ctx)[0]         # (H,N,3)
     fidx = pd.date_range(idx[-1] + pd.Timedelta(hours=1), periods=horizon, freq="h")
     an = anomaly_status(z, idx)
     res = []
@@ -189,7 +266,8 @@ def run(df: pd.DataFrame, horizon: int = 24, alpha: float = 0.10, capacity: floa
         rlo, rhi = Pl[:, n, 0] * s, Pl[:, n, 2] * s
         lo = np.maximum(0.0, Pl[:, n, 0] - Q) * s
         hi = (Pl[:, n, 2] + Q) * s
-        res.append(Result(name, d[name], fidx, med, lo, hi, rlo, rhi, an[n], capacity_status(med, hi, capacity), bt))
+        res.append(Result(name, d[name], fidx, med, lo, hi, rlo, rhi, an[n], capacity_status(med, hi, capacity), bt,
+                          used[n], config, None if cmp_all is None else {**cmp_all, "series": cmp_series[n]}))
     return res
 
 
@@ -220,7 +298,8 @@ def write_report(results: list[Result], out_dir: str, alpha: float, capacity: fl
         pk = int(np.argmax(r.med))
         a = r.anomaly
         an_txt = f"{a['direction']} ({a['hours']}/24 giờ, liên tiếp tối đa {a['longest_run']})" if a["hours"] else "không"
-        rows.append(f"<tr><td>{html.escape(r.name)}</td><td>{r.med.max():,.0f} ({r.fidx[pk]:%d/%m %H:%M})</td><td>{r.hi.max():,.0f}</td>"
+        nb_txt = "không dùng" if r.neighbors is None else (", ".join(map(str, r.neighbors)) if r.neighbors else "trung bình các chuỗi còn lại")
+        rows.append(f"<tr><td>{html.escape(str(r.name))}</td><td>{html.escape(nb_txt)}</td><td>{r.med.max():,.0f} ({r.fidx[pk]:%d/%m %H:%M})</td><td>{r.hi.max():,.0f}</td>"
                     f"<td>{html.escape(r.capacity['level'])}</td><td>{'⚠ ' if a['alert'] else ''}{html.escape(an_txt)}</td></tr>")
         cards.append(f"<h3>{html.escape(r.name)}</h3><img style='max-width:100%' src='data:image/png;base64,{_plot(r, capacity, alpha)}'>")
         for i, t in enumerate(r.fidx):
@@ -230,21 +309,30 @@ def write_report(results: list[Result], out_dir: str, alpha: float, capacity: fl
     b = results[0].backtest
     bt_line = (f"độ phủ khoảng 90% trên {b['n_origins_test']} mốc cuối: chưa hiệu chuẩn {b['raw']:.0%} → hiệu chuẩn {b['calibrated']:.0%} (hiệu chuẩn bằng {b['n_origins_cal']} mốc đầu)" if b else "không đủ mốc để backtest")
     cap_txt = f"{capacity:,.0f}" if capacity is not None else "không đặt"
+    c = results[0].compare
+    cmp_line = ("" if not c else f"<p><b>Đối chiếu tại {c['n_origins']} mốc quá khứ (sai số tuyệt đối trung bình trên chuỗi đã chuẩn hoá):</b> "
+                f"có biến lân cận {c['mae_neighbors']:.4f}; từng chuỗi độc lập {c['mae_independent']:.4f}; "
+                f"{c['series_better']}/{c['n_series']} chuỗi có sai số thấp hơn khi dùng biến lân cận.</p>")
+    cfg = results[0].config
+    cfg_note = ("biến phụ trợ quá khứ: trung bình các chuỗi lân cận (nb) và trung bình mọi chuỗi trong tệp (city)"
+                if results[0].neighbors is not None else "không có biến phụ trợ (tệp chỉ có một chuỗi hoặc đã tắt thông tin lân cận)")
     doc = f"""<!doctype html><html lang="vi"><meta charset="utf-8"><title>Dự báo lưu lượng</title>
 <style>body{{font:14px/1.5 system-ui,sans-serif;max-width:980px;margin:24px auto;padding:0 12px;color:#0f172a}}
 table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #cbd5e1;padding:5px 8px;text-align:left;font-size:13px}}th{{background:#f1f5f9}}
 .note{{background:#fffbeb;border:1px solid #fcd34d;padding:8px 12px;font-size:13px}}</style>
 <h2>Dự báo lưu lượng {horizon} giờ tới</h2>
-<p>Dữ liệu đến {results[0].hist.index[-1]:%d/%m/%Y %H:%M}. Mô hình: Chronos-2 zero-shot (CPU). Khoảng {int((1 - alpha) * 100)}% hiệu chuẩn bằng CQR. Ngưỡng dung lượng: {cap_txt}.</p>
-<table><tr><th>Chuỗi</th><th>Đỉnh dự báo (trung vị)</th><th>Cận trên cao nhất</th><th>Nguy cơ vượt ngưỡng</th><th>Bất thường 24 giờ qua</th></tr>{''.join(rows)}</table>
+<p>Dữ liệu đến {results[0].hist.index[-1]:%d/%m/%Y %H:%M}. Cấu hình: {html.escape(cfg)} zero-shot, {cfg_note}. Khoảng {int((1 - alpha) * 100)}% hiệu chuẩn bằng CQR. Ngưỡng dung lượng: {cap_txt}.</p>
+<table><tr><th>Chuỗi</th><th>Lân cận</th><th>Đỉnh dự báo (trung vị)</th><th>Cận trên cao nhất</th><th>Nguy cơ vượt ngưỡng</th><th>Bất thường 24 giờ qua</th></tr>{''.join(rows)}</table>
 {''.join(cards)}
 <p><b>Backtest chung (gộp mọi chuỗi):</b> {bt_line}</p>
+{cmp_line}
 <div class="note"><b>Giới hạn.</b> Công cụ minh họa cho đồ án, không thay thế quyết định vận hành. Độ phủ backtest tính trên ít mốc liên tiếp nên chỉ mang tính tham khảo;
 trong thực nghiệm, khoảng chưa hiệu chuẩn thường thiếu phủ ở kỳ lễ và giai đoạn bất thường (xem Chương 4). Cảnh báo bất thường dựa trên hồ sơ mùa vụ của lịch sử và nhạy với lịch sử ngắn.</div></html>"""
     path = os.path.join(out_dir, "report.html")
     open(path, "w", encoding="utf-8").write(doc)
     summary = {r.name: {"peak_median": float(r.med.max()), "max_upper": float(r.hi.max()), "capacity": r.capacity,
-                        "anomaly": r.anomaly, "backtest": r.backtest} for r in results}
+                        "anomaly": r.anomaly, "backtest": r.backtest, "config": r.config, "neighbors": r.neighbors,
+                        "compare": r.compare} for r in results}
     json.dump(summary, open(os.path.join(out_dir, "summary.json"), "w"), ensure_ascii=False, indent=1)
     return {"report": path, "summary": summary}
 
@@ -257,13 +345,23 @@ def main(argv=None):
     ap.add_argument("--capacity", type=float, help="ngưỡng dung lượng, cùng đơn vị với dữ liệu")
     ap.add_argument("--calib-origins", type=int, default=40); ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--out-dir", default="demo_out")
+    ap.add_argument("--neighbors", help='tệp CSV hai cột (series, neighbor); bỏ trống thì suy từ tên cột "trạm/sector"')
+    ap.add_argument("--no-neighbors", action="store_true", help="xử lý từng chuỗi độc lập (không dùng biến lân cận)")
+    ap.add_argument("--no-compare", action="store_true", help="không chạy thêm cấu hình độc lập để đối chiếu sai số")
     a = ap.parse_args(argv)
     df = load_series(a.csv, a.time_col, a.columns, a.agg)
-    res = run(df, a.horizon, a.alpha, a.capacity, a.calib_origins, threads=a.threads)
+    nbm = load_neighbors(a.neighbors, list(df.columns)) if a.neighbors else None
+    res = run(df, a.horizon, a.alpha, a.capacity, a.calib_origins, threads=a.threads, neighbors=nbm,
+              use_neighbors=not a.no_neighbors, compare=not a.no_compare)
     out = write_report(res, a.out_dir, a.alpha, a.capacity, a.horizon)
     for n, s in out["summary"].items():
         print(f"{n}: đỉnh {s['peak_median']:,.0f}; cận trên {s['max_upper']:,.0f}; ngưỡng: {s['capacity']['level']}; "
               f"bất thường: {'CÓ' if s['anomaly']['alert'] else 'không'}; backtest: {s['backtest']}")
+    c = res[0].compare
+    print("Cấu hình:", res[0].config)
+    if c:
+        print(f"Đối chiếu {c['n_origins']} mốc quá khứ: MAE chuẩn hoá có lân cận {c['mae_neighbors']:.4f}; độc lập {c['mae_independent']:.4f}; "
+              f"{c['series_better']}/{c['n_series']} chuỗi tốt hơn khi có lân cận")
     print("Báo cáo:", out["report"])
 
 

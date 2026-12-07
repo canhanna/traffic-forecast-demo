@@ -12,7 +12,7 @@ Lần chạy đầu tiên tải trọng số `amazon/chronos-2` (khoảng 0,5 GB
 
 ## Dữ liệu vào
 Tệp CSV: cột đầu là thời gian, các cột sau là lưu lượng (tối đa 20 cột). Mỗi chuỗi cần ít nhất 14 ngày dữ liệu liên tục theo giờ ở cuối.
-Dữ liệu mẫu: `demo/sample_data/slovak_lte1800_5sectors.csv` (5 sector từ bộ dữ liệu Slovakia, CC-BY 4.0).
+Dữ liệu mẫu: `demo/sample_data/slovak_lte1800_5sites_15sectors.csv` (15 sector thuộc 5 trạm từ bộ dữ liệu Slovakia, CC-BY 4.0; các sector cùng trạm được dùng làm lân cận của nhau).
 
 ## Triển khai trên Streamlit Community Cloud
 1. Đẩy thư mục này lên một kho GitHub (tệp chính: `app.py`).
